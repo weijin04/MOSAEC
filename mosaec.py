@@ -766,17 +766,14 @@ def get_CN(atom: Atom) -> int:
     return CN
 
 
-def valence_e(elmnt: Atom) -> int:
-    """
-    Determines the number of valence electrons of an atom/element.
+from functools import lru_cache
 
-    Parameters:
-        elmnt (ccdc.molecule.Atom): Atom object.
 
-    Returns:
-        valence (int): Atom's valence electron count.
-    """
-    atom = mendeleev.element(elmnt.atomic_symbol)
+@lru_cache(maxsize=None)
+def _valence_e_by_symbol(symbol: str) -> int:
+    """Cached element-level valence-electron lookup (mendeleev call is expensive)."""
+    atom = mendeleev.element(symbol)
+    valence = 0
     if atom.block == "s":
         valence = atom.group_id
     if atom.block == "p":
@@ -793,6 +790,24 @@ def valence_e(elmnt: Atom) -> int:
     if atom.symbol == "He":
         valence = 2
     return valence
+
+
+@lru_cache(maxsize=None)
+def _is_f_block(symbol: str) -> bool:
+    return mendeleev.element(symbol).block == "f"
+
+
+def valence_e(elmnt: Atom) -> int:
+    """
+    Determines the number of valence electrons of an atom/element.
+
+    Parameters:
+        elmnt (ccdc.molecule.Atom): Atom object.
+
+    Returns:
+        valence (int): Atom's valence electron count.
+    """
+    return _valence_e_by_symbol(elmnt.atomic_symbol)
 
 
 def carbocation_check(atom: Atom) -> Literal["tetrahedral", "trigonal"]:
@@ -2576,6 +2591,11 @@ ONProb = ONprobabilities()
 HighestProbON = ONmostprob(ONProb)
 # output data dictionary
 alldata = pd.DataFrame()
+# Row buffer: accumulate dicts and convert to DataFrame once at end. The
+# original code did `pd.concat([alldata, entrydata])` per metal-per-file and
+# `alldata.to_csv(...)` per file, which is O(N*M^2) on growing pandas state
+# and O(N) re-rewrites of the full CSV. We collect dicts here and flush once.
+_rows_buffer: list[dict] = []
 # structures failing during structure file parsing
 ZeroVectorlist = []
 
@@ -2791,13 +2811,13 @@ for file in os.listdir(cwd):
             # for non f-block, metal electron count above 20
             # is suspicious, flag for inspection
             if (noint_outer[metal][1] > 20) and (
-                not mendeleev.element(metal.atomic_symbol).block == "f"
+                not _is_f_block(metal.atomic_symbol)
             ):
                 high_count[metal] = "INSPECT"
             # for f-block, metal electron count above 32
             # is suspicious, flag for inspection
             if (noint_outer[metal][1] > 32) and (
-                mendeleev.element(metal.atomic_symbol).block == "f"
+                _is_f_block(metal.atomic_symbol)
             ):
                 high_count[metal] = "INSPECT"
             # metal electron count below 14
@@ -2969,34 +2989,35 @@ for file in os.listdir(cwd):
 
         # output os, ec, and error flags for each metal
         for metal in noint_outer:
-            entrydata = pd.DataFrame(
-                {
-                    "CIF": [file],
-                    "Metal": [metal.label],
-                    "ON_coordination_ONLY": [ONEC_inner[metal][0]],
-                    "EC_coordination_ONLY": [ONEC_inner[metal][1]],
-                    "ON_coordination+Outer_Sphere": [ONEC_inout[metal][0]],
-                    "EC_coordination+Outer_Sphere": [ONEC_inout[metal][1]],
-                    "ON_network_redistributed": [noint_balance[metal][0]],
-                    "EC_network_redistributed": [noint_balance[metal][1]],
-                    "ON_global": [globaldis[metal][0]],
-                    "EC_global": [globaldis[metal][1]],
-                    "ON_network+Outer_Sphere": [noint_outer[metal][0]],
-                    "EC_network+Outer_Sphere": [noint_outer[metal][1]],
-                    "Impossible": [impossible_valence[metal]],
-                    "Unknown": [unknown_valence[metal]],
-                    "Zero_Valent": [zero_valence[metal]],
-                    "noint_flag": [noint_flag[metal]],
-                    "low_prob_1": [low_prob_1[metal]],
-                    "low_prob_2": [low_prob_2[metal]],
-                    "low_prob_3": [low_prob_3[metal]],
-                    "low_prob_multi": [low_prob_multi[metal]],
-                    "high_count": [high_count[metal]],
-                    "low_count": [low_count[metal]],
-                }
-            )
-            alldata = pd.concat([alldata, entrydata])
-        alldata.to_csv(os.path.join(cwd, "OxStatesOutput.csv"))
-        if not len(ZeroVectorlist) == 0:
-            failmofs = open("ZeroVectorError.txt", "w")
-            failmofs.writelines(ZeroVectorlist)
+            _rows_buffer.append({
+                "CIF": file,
+                "Metal": metal.label,
+                "ON_coordination_ONLY": ONEC_inner[metal][0],
+                "EC_coordination_ONLY": ONEC_inner[metal][1],
+                "ON_coordination+Outer_Sphere": ONEC_inout[metal][0],
+                "EC_coordination+Outer_Sphere": ONEC_inout[metal][1],
+                "ON_network_redistributed": noint_balance[metal][0],
+                "EC_network_redistributed": noint_balance[metal][1],
+                "ON_global": globaldis[metal][0],
+                "EC_global": globaldis[metal][1],
+                "ON_network+Outer_Sphere": noint_outer[metal][0],
+                "EC_network+Outer_Sphere": noint_outer[metal][1],
+                "Impossible": impossible_valence[metal],
+                "Unknown": unknown_valence[metal],
+                "Zero_Valent": zero_valence[metal],
+                "noint_flag": noint_flag[metal],
+                "low_prob_1": low_prob_1[metal],
+                "low_prob_2": low_prob_2[metal],
+                "low_prob_3": low_prob_3[metal],
+                "low_prob_multi": low_prob_multi[metal],
+                "high_count": high_count[metal],
+                "low_count": low_count[metal],
+            })
+
+# Flush once after all files are processed.
+if _rows_buffer:
+    alldata = pd.DataFrame(_rows_buffer)
+alldata.to_csv(os.path.join(cwd, "OxStatesOutput.csv"), index=False)
+if not len(ZeroVectorlist) == 0:
+    with open("ZeroVectorError.txt", "w") as failmofs:
+        failmofs.writelines(ZeroVectorlist)
